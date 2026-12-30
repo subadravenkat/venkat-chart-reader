@@ -1,0 +1,629 @@
+//@version=6
+indicator("VENKAT - UT PRO SMART TRADE ENGINE V3.3 Claude Exact Signals", overlay=true, max_labels_count=500)
+
+//==================================================
+// INPUTS
+//==================================================
+groupUT = "UT Bot"
+sensitivity = input.float(1.0, "UT Sensitivity", minval=0.1, group=groupUT)
+sensitivity2 = input.int(2, "Second UT Sensitivity", minval=1, maxval=5, group=groupUT)
+atrPeriod = input.int(10, "ATR Period", group=groupUT)
+useHA = input.bool(false, "Use Heikin Ashi", group=groupUT)
+showSignals = input.bool(true, "Show BUY / SELL Labels", group=groupUT)
+showTrail = input.bool(true, "Show UT Trail", group=groupUT)
+
+groupFlow = "Order Flow"
+cdLookback = input.int(25, "CDV Lookback", minval=5, group=groupFlow)
+cdThreshold = input.float(1.0, "CDV Strength Threshold", minval=0.1, group=groupFlow)
+imbLookback = input.int(20, "IMB Lookback", minval=5, group=groupFlow)
+imbStrength = input.float(1.5, "IMB Strength", minval=0.5, group=groupFlow)
+obvLength = input.int(20, "OBV SMA Length", minval=2, group=groupFlow)
+
+groupDash = "Dashboard"
+showDashboard = input.bool(true, "Show Dashboard", group=groupDash)
+replayMode = input.bool(true, "Replay Mode", group=groupDash)
+adxLength = input.int(14, "ADX Length", group=groupDash)
+adrLength = input.int(14, "ADR Length", group=groupDash)
+
+groupOther = "Momentum"
+squeezeLength = input.int(20, "Squeeze Length", group=groupOther)
+squeezeMult = input.float(2.0, "Squeeze Multiplier", group=groupOther)
+momLength = input.int(5, "Breakout Momentum Length", group=groupOther)
+tpMult = input.float(2.0, "TP1 ATR Multiplier", group=groupOther)
+slMult = input.float(1.5, "SL ATR Multiplier", group=groupOther)
+
+ //==================================================
+ // CAMARILLA + EMA INPUTS
+ //==================================================
+groupCam = "Camarilla Levels"
+
+showCamarilla = input.bool(true, "Show Camarilla Levels", group=groupCam)
+showCP = input.bool(true, "Show Central Pivot", group=groupCam)
+showH1L1 = input.bool(true, "Show H1 / L1", group=groupCam)
+showH2L2 = input.bool(true, "Show H2 / L2", group=groupCam)
+showH3L3 = input.bool(true, "Show H3 / L3", group=groupCam)
+showH4L4 = input.bool(true, "Show H4 / L4", group=groupCam)
+showH5L5 = input.bool(true, "Show H5 / L5", group=groupCam)
+
+groupEMA = "EMA Settings"
+showEMA20 = input.bool(true, "Show EMA 20", group=groupEMA)
+showEMA200 = input.bool(true, "Show EMA 200", group=groupEMA)
+
+//==================================================
+// SOURCE AND ATR
+//==================================================
+haClose = (open + high + low + close) / 4.0
+src = useHA ? haClose : close
+
+atr = ta.atr(atrPeriod)
+nLoss = sensitivity * atr
+
+//==================================================
+// UT TRAILING STOP
+//==================================================
+var float trailStop = na
+trailPrev = nz(trailStop[1], src)
+
+rising = src > trailPrev and src[1] > trailPrev
+falling = src < trailPrev and src[1] < trailPrev
+
+if rising
+    trailStop := math.max(trailPrev, src - nLoss)
+else if falling
+    trailStop := math.min(trailPrev, src + nLoss)
+else
+    trailStop := src > trailPrev ? src - nLoss : src + nLoss
+
+var int pos = 0
+
+if src[1] < trailPrev and src > trailPrev
+    pos := 1
+else if src[1] > trailPrev and src < trailPrev
+    pos := -1
+else
+    pos := nz(pos[1], 0)
+
+prevPos = nz(pos[1], 0)
+
+// Claude dual UT crossover
+var float trailStop2 = na
+trailPrev2 = nz(trailStop2[1], src)
+nLoss2 = sensitivity2 * atr
+trailStop2 := src > trailPrev2 and src[1] > trailPrev2 ? math.max(trailPrev2, src - nLoss2) : src < trailPrev2 and src[1] < trailPrev2 ? math.min(trailPrev2, src + nLoss2) : src > trailPrev2 ? src - nLoss2 : src + nLoss2
+buySignal = ta.crossover(trailStop, trailStop2)
+sellSignal = ta.crossunder(trailStop, trailStop2)
+
+plot(showTrail ? trailStop : na, "UT Trail",
+     color=close >= trailStop ? color.lime : color.red,
+     linewidth=1, style=plot.style_circles)
+
+//==================================================
+// CDV - CUMULATIVE DELTA VOLUME
+//==================================================
+barRange = math.max(high - low, syminfo.mintick)
+delta = nz(volume) * (close - open) / barRange
+
+var float cumulativeDelta = 0.0
+cumulativeDelta := ta.change(time("D", "Asia/Kolkata")) != 0 ? delta : nz(cumulativeDelta[1]) + delta
+
+cdSma = ta.sma(cumulativeDelta, cdLookback)
+cdStd = ta.stdev(cumulativeDelta, cdLookback)
+
+normalizedCD = not na(cdStd) and cdStd > 0 ?
+     (cumulativeDelta - cdSma) / cdStd : 0.0
+
+cdText = normalizedCD > cdThreshold ? "STRONG BULL" :
+     normalizedCD > 0.4 ? "BULLISH" :
+     normalizedCD < -cdThreshold ? "STRONG BEAR" :
+     normalizedCD < -0.4 ? "BEARISH" : "NEUTRAL"
+
+cdColor = normalizedCD > cdThreshold ? color.lime :
+     normalizedCD > 0.4 ? color.green :
+     normalizedCD < -cdThreshold ? color.red :
+     normalizedCD < -0.4 ? color.maroon : color.gray
+
+ //==================================================
+ // CDV CANDLE COLOURING
+ //==================================================
+showCDVCandles = input.bool(true, "Show CDV Candle Colours", group="Order Flow")
+
+// Claude three-bar CDV imbalance and decay (separate from dashboard IMB)
+flowChange = cumulativeDelta - cumulativeDelta[3]
+flowThreshold = ta.stdev(cumulativeDelta, 20)
+flowUp = flowChange > 0 and close > close[3]
+flowDown = flowChange < 0 and close < close[3]
+flowStrong = math.abs(flowChange) > flowThreshold
+flowWeak = math.abs(flowChange) > flowThreshold * 0.4 and math.abs(flowChange) <= flowThreshold
+flowColor = flowStrong and flowUp ? color.lime : flowStrong and flowDown ? color.purple : flowWeak and flowUp ? color.new(color.teal, 40) : flowWeak and flowDown ? color.new(color.orange, 40) : color.new(color.gray, 70)
+var float flowScore = 0.0
+flowDecay = timeframe.isminutes and timeframe.multiplier <= 5 ? 10.0 : timeframe.isminutes and timeframe.multiplier <= 15 ? 6.0 : 4.0
+flowScore := flowStrong and (flowUp or flowDown) ? 100.0 : math.max(nz(flowScore[1]) - flowDecay, 0.0)
+candleColor = normalizedCD < -cdThreshold ? color.purple : normalizedCD > cdThreshold ? color.lime : flowColor
+candleOpacity = flowScore >= 70 ? 0 : flowScore >= 40 ? 40 : flowScore > 0 ? 70 : 80
+barcolor(showCDVCandles ? color.new(candleColor, candleOpacity) : na, title="CDV Flow Candles")
+
+//==================================================
+// IMB - DELTA IMBALANCE
+//==================================================
+deltaSma = ta.sma(delta, imbLookback)
+deltaStd = ta.stdev(delta, imbLookback)
+
+imbZ = not na(deltaStd) and deltaStd > 0 ?
+     (delta - deltaSma) / deltaStd : 0.0
+
+imbBull = imbZ >= imbStrength
+imbBear = imbZ <= -imbStrength
+
+imbText = imbBull ? "BUY IMB" :
+     imbBear ? "SELL IMB" :
+     imbZ > 0 ? "BULLISH" :
+     imbZ < 0 ? "BEARISH" : "NEUTRAL"
+
+imbColor = imbBull ? color.green :
+     imbBear ? color.red :
+     color.gray
+
+//==================================================
+// OBV - ON BALANCE VOLUME
+//==================================================
+var float obv = 0.0
+
+obvChange = close > close[1] ? nz(volume) :
+     close < close[1] ? -nz(volume) : 0.0
+
+obv += obvChange
+
+obvAvg = ta.sma(obv, obvLength)
+
+obvBull = obv > obvAvg and obv > obv[1]
+obvBear = obv < obvAvg and obv < obv[1]
+
+obvText = obvBull ? "BULLISH" :
+     obvBear ? "BEARISH" : "NEUTRAL"
+
+obvColor = obvBull ? color.green :
+     obvBear ? color.red : color.gray
+
+//==================================================
+// ADX
+//==================================================
+[plusDI, minusDI, adxValue] = ta.dmi(adxLength, adxLength)
+
+adxText = adxValue >= 25 ? "STRONG" :
+     adxValue >= 20 ? "MODERATE" : "WEAK"
+
+adxColor = adxValue >= 25 ? color.green :
+     adxValue >= 20 ? color.orange : color.red
+
+//==================================================
+// ADR - DAILY RANGE
+//==================================================
+dailyRange = request.security(syminfo.tickerid, "D", high - low)
+adr = request.security(syminfo.tickerid, "D", ta.sma(high - low, adrLength)[1], lookahead=barmerge.lookahead_on)
+
+var float dayHigh = na
+var float dayLow = na
+dayHigh := timeframe.change("D") or na(dayHigh) ? high : math.max(dayHigh, high)
+dayLow := timeframe.change("D") or na(dayLow) ? low : math.min(dayLow, low)
+
+dayRange = dayHigh - dayLow
+adrPercent = not na(adr) and adr > 0 ? dayRange / adr * 100 : 0
+
+adrText = str.tostring(adr, "#.##") + " | " +
+     str.tostring(adrPercent, "#.##") + "%"
+
+adrColor = adrPercent > 80 ? color.red :
+     adrPercent >= 30 ? color.green : color.orange
+
+ //==================================================
+ // CAMARILLA PIVOT LEVELS - PREVIOUS DAY
+ //==================================================
+pivotTF = timeframe.in_seconds() <= 86400 ? "D" : timeframe.period
+prevHigh = request.security(syminfo.tickerid, pivotTF, high[1], lookahead=barmerge.lookahead_on)
+prevLow = request.security(syminfo.tickerid, pivotTF, low[1], lookahead=barmerge.lookahead_on)
+prevClose = request.security(syminfo.tickerid, pivotTF, close[1], lookahead=barmerge.lookahead_on)
+
+camRange = prevHigh - prevLow
+
+CP = (prevHigh + prevLow + prevClose) / 3
+
+H1 = prevClose + camRange * 1.1 / 12
+H2 = prevClose + camRange * 1.1 / 6
+H3 = prevClose + camRange * 1.1 / 4
+H4 = prevClose + camRange * 1.1 / 2
+
+L1 = prevClose - camRange * 1.1 / 12
+L2 = prevClose - camRange * 1.1 / 6
+L3 = prevClose - camRange * 1.1 / 4
+L4 = prevClose - camRange * 1.1 / 2
+
+H5 = (prevHigh / prevLow) * prevClose
+L5 = prevClose - (H5 - prevClose)
+
+//==================================================
+// CAMARILLA PLOTS
+//==================================================
+plot(showCamarilla and showCP ? CP : na, "Cam CP", color=color.yellow, linewidth=1, style=plot.style_circles)
+
+plot(showCamarilla and showH1L1 ? H1 : na, "H1", color=color.new(color.red, 55), style=plot.style_circles, linewidth=1)
+plot(showCamarilla and showH1L1 ? L1 : na, "L1", color=color.new(color.green, 55), style=plot.style_circles, linewidth=1)
+
+plot(showCamarilla and showH2L2 ? H2 : na, "H2", color=color.new(color.red, 35), style=plot.style_circles, linewidth=1)
+plot(showCamarilla and showH2L2 ? L2 : na, "L2", color=color.new(color.green, 35), style=plot.style_circles, linewidth=1)
+
+plot(showCamarilla and showH3L3 ? H3 : na, "H3", color=color.red, linewidth=1, style=plot.style_circles)
+plot(showCamarilla and showH3L3 ? L3 : na, "L3", color=color.lime, linewidth=1, style=plot.style_circles)
+
+plot(showCamarilla and showH4L4 ? H4 : na, "H4", color=color.maroon, linewidth=1, style=plot.style_circles)
+plot(showCamarilla and showH4L4 ? L4 : na, "L4", color=color.green, linewidth=1, style=plot.style_circles)
+
+plot(showCamarilla and showH5L5 ? H5 : na, "H5", color=color.purple, linewidth=1, style=plot.style_circles)
+plot(showCamarilla and showH5L5 ? L5 : na, "L5", color=color.aqua, linewidth=1, style=plot.style_circles)
+
+ //==================================================
+ // EMA 20 / EMA 200
+ //==================================================
+ema20 = ta.ema(close, 20)
+ema200 = ta.ema(close, 200)
+
+plot(showEMA20 ? ema20 : na,
+     title="EMA 20",
+     color=color.aqua,
+     linewidth=1, style=plot.style_circles)
+
+plot(showEMA200 ? ema200 : na,
+     title="EMA 200",
+     color=color.orange,
+     linewidth=1, style=plot.style_circles)
+
+//==================================================
+// SQUEEZE
+//==================================================
+basis = ta.sma(src, squeezeLength)
+dev = squeezeMult * ta.stdev(src, squeezeLength)
+
+upperBB = basis + dev
+lowerBB = basis - dev
+
+kcMA = ta.ema(src, squeezeLength)
+kcATR = ta.atr(squeezeLength)
+
+upperKC = kcMA + kcATR * squeezeMult
+lowerKC = kcMA - kcATR * squeezeMult
+
+squeezeOn = lowerBB > lowerKC and upperBB < upperKC
+squeezeOff = lowerBB < lowerKC and upperBB > upperKC
+
+squeezeText = squeezeOn ? "SQZ ON" :
+     squeezeOff ? "SQZ OFF" : "NORMAL"
+
+squeezeColor = squeezeOn ? color.red :
+     squeezeOff ? color.green : color.gray
+
+//==================================================
+// SQUEEZE MOMENTUM
+//==================================================
+squeezeMomentum = ta.linreg(
+     close - (ta.highest(high, squeezeLength) +
+     ta.lowest(low, squeezeLength)) / 2,
+     squeezeLength, 0)
+
+momColor = squeezeMomentum > 0 ? color.green : color.red
+
+//==================================================
+// BREAKOUT
+//==================================================
+momentumVal = ta.sma(close - open, momLength)
+
+breakoutUp = squeezeOff and momentumVal > 0
+breakoutDown = squeezeOff and momentumVal < 0
+
+breakoutText = breakoutUp ? "UP" :
+     breakoutDown ? "DOWN" : "NO BRK"
+
+breakoutColor = breakoutUp ? color.green :
+     breakoutDown ? color.red : color.gray
+
+// SMART ENGINE
+mode = input.string("Balanced", "Trading mode", options=["Aggressive", "Balanced", "Conservative"], group="Smart engine")
+useEntryWindow = input.bool(false, "Restrict entry to custom window", group="Smart engine")
+entrySession = input.session("0915-1515", "Optional entry window (IST)", group="Smart engine")
+marketSession = input.session("0915-1530", "Market session (IST)", group="Smart engine")
+exitSession = input.session("1515-1530", "Square-off window (IST)", group="Smart engine")
+ibSession = input.session("0915-0930", "Initial balance window (IST)", group="Smart engine")
+showIB = input.bool(true, "Show IB", group="Smart engine")
+useIB = input.bool(false, "Require IB breakout", group="Smart engine")
+showDots = input.bool(true, "Squeeze dots", group="Smart engine")
+showLevels = input.bool(false, "Show active trade levels", group="Smart engine")
+useCamTarget = input.bool(true, "Use nearest Camarilla target if RR sufficient", group="Smart engine")
+rr = input.float(2.0, "Final target RR", minval=1.5, group="Smart engine")
+minRR = input.float(1.5, "Minimum available RR", minval=1, group="Smart engine")
+maxExtension = input.float(2.5, "Max distance from EMA20 (ATR)", minval=0.1, group="Smart engine")
+allowPriceOnly = input.bool(true, "Allow price-only signals if volume unavailable", group="Smart engine")
+requireCamRR = input.bool(false, "Require Camarilla reward/risk filter", group="Smart engine")
+// V3 candle engine settings
+entryMode = input.string("Hybrid", "Entry engine", options=["CDV Colour", "Hybrid", "Smart Engine"], group="Candle engine")
+strongOnly = input.bool(true, "Strong CDV colours only", group="Candle engine")
+priceBreak = input.bool(true, "Require previous candle high/low break", group="Candle engine")
+filterSQ = input.bool(true, "Require SQZ OFF", group="Candle engine")
+filterEMA = input.bool(true, "Hybrid: EMA20 filter", group="Candle engine")
+filterADX = input.bool(true, "Hybrid: ADX filter", group="Candle engine")
+filterHTF = input.bool(false, "Candle modes: HTF confirmation", group="Candle engine")
+filterUT = input.bool(false, "Candle modes: UT confirmation", group="Candle engine")
+filterOBV = input.bool(false, "Candle modes: OBV confirmation", group="Candle engine")
+filterIMB = input.bool(false, "Candle modes: IMB confirmation", group="Candle engine")
+filterExtension = input.bool(false, "Candle modes: EMA distance filter", group="Candle engine")
+stopMode = input.string("Entry candle", "Initial stop", options=["Entry candle", "ATR"], group="Candle engine")
+stopBuffer = input.int(1, "Candle stop buffer (ticks)", minval=0, group="Candle engine")
+colourExit = input.string("Strong opposite", "Colour exit", options=["Strong opposite", "Any opposite", "Off"], group="Candle engine")
+exitBars = input.int(2, "Opposite candles required", minval=1, maxval=3, group="Candle engine")
+protectTrend = input.bool(true, "Protect strong trend from colour exits", group="Candle engine")
+useUTExit = input.bool(false, "Exit on UT reversal", group="Candle engine")
+useUTTrail = input.bool(false, "Trail with UT stop", group="Candle engine")
+moveBE = input.bool(true, "Move stop to entry after TP1", group="Candle engine")
+// Chart timeframe signals with adaptive higher timeframe confirmation.
+validTF = true
+f_trend() =>
+    e = ta.ema(close, 20)
+    close > e and e > e[1] ? 1 : close < e and e < e[1] ? -1 : 0
+chartTrend = f_trend()
+f_tf(string tf) =>
+    requested = timeframe.in_seconds(tf)
+    current = timeframe.in_seconds()
+    higher = request.security(syminfo.tickerid, tf, f_trend()[1], lookahead=barmerge.lookahead_on)
+    lower = request.security(syminfo.tickerid, tf, f_trend(), lookahead=barmerge.lookahead_off)
+    requested > current ? higher : requested == current ? chartTrend : lower
+trend5 = f_tf("5")
+t15 = f_tf("15")
+t60 = f_tf("60")
+t240 = f_tf("240")
+chartSeconds = timeframe.in_seconds()
+confirmTF1 = chartSeconds < 900 ? "15" : chartSeconds < 3600 ? "60" : chartSeconds < 14400 ? "240" : chartSeconds < 86400 ? "D" : chartSeconds < 604800 ? "W" : "M"
+confirmTF2 = chartSeconds < 900 ? "60" : chartSeconds < 3600 ? "240" : chartSeconds < 14400 ? "D" : chartSeconds < 86400 ? "W" : "M"
+confirmTF3 = chartSeconds < 900 ? "240" : chartSeconds < 3600 ? "D" : chartSeconds < 14400 ? "W" : "M"
+confirm1 = f_tf(confirmTF1)
+confirm2 = f_tf(confirmTF2)
+confirm3 = f_tf(confirmTF3)
+f_htf(int d) =>
+    confirm1 == d and (mode == "Aggressive" or (mode == "Balanced" ? confirm2 != -d : confirm2 == d)) and (mode != "Conservative" or confirm3 == d)
+minScore = mode == "Aggressive" ? 65 : mode == "Balanced" ? 70 : 85
+minADX = mode == "Aggressive" ? 18 : mode == "Balanced" ? 20 : 25
+inMarket = not na(time(timeframe.period, marketSession, "Asia/Kolkata"))
+inEntry = inMarket and (not useEntryWindow or not na(time(timeframe.period, entrySession, "Asia/Kolkata")))
+squareOff = not na(time(timeframe.period, exitSession, "Asia/Kolkata"))
+ibSupported = timeframe.isintraday and timeframe.in_seconds() <= 900
+inIB = ibSupported and not na(time(timeframe.period, ibSession, "Asia/Kolkata"))
+newDay = timeframe.change("D")
+var float ibH = na
+var float ibL = na
+var bool ibDone = false
+if newDay
+    ibH := na
+    ibL := na
+    ibDone := false
+if inIB
+    ibH := na(ibH) ? high : math.max(ibH, high)
+    ibL := na(ibL) ? low : math.min(ibL, low)
+if not inIB and not na(ibH)
+    ibDone := true
+plot(showIB and ibDone ? ibH : na, "IB High", color=color.blue, linewidth=1, style=plot.style_circles)
+plot(showIB and ibDone ? ibL : na, "IB Low", color=color.orange, linewidth=1, style=plot.style_circles)
+// Squeeze phase: release is first expansion after compression or normal.
+release = squeezeOff and not squeezeOff[1]
+bullMom = squeezeMomentum > 0
+bearMom = squeezeMomentum < 0
+accelerating = math.abs(squeezeMomentum) > math.abs(squeezeMomentum[1])
+exhaust = squeezeOff and not release and not accelerating
+sqState = squeezeOn ? "COMPRESSION" : release ? (bullMom ? "BULL RELEASE" : bearMom ? "BEAR RELEASE" : "NORMAL") : exhaust ? "EXHAUSTION" : squeezeOff and bullMom ? "BULL CONT" : squeezeOff and bearMom ? "BEAR CONT" : "NORMAL"
+sqCol = squeezeOn ? color.yellow : release and bullMom ? color.lime : release and bearMom ? color.red : exhaust ? color.purple : squeezeOff and bullMom ? color.green : squeezeOff and bearMom ? color.maroon : color.gray
+plotshape(showDots and barstate.isconfirmed, title="Squeeze state", style=shape.circle, location=location.bottom, color=sqCol, size=size.tiny)
+// Camarilla and price structure
+bullBreak = close > H4 and close[1] <= H4
+bearBreak = close < L4 and close[1] >= L4
+bullRev = low <= L3 and close > L3 and close > open
+bearRev = high >= H3 and close < H3 and close < open
+bullRetest = close > H4 and low <= H4 and close > open
+bearRetest = close < L4 and high >= L4 and close < open
+ibUp = ibDone and close > ibH
+ibDown = ibDone and close < ibL
+bullStructure = bullBreak or bullRev or bullRetest or (ibUp and close > high[1]) or (close > ema20 and close > high[1])
+bearStructure = bearBreak or bearRev or bearRetest or (ibDown and close < low[1]) or (close < ema20 and close < low[1])
+setup = bullBreak ? "H4 BREAKOUT" : bearBreak ? "L4 BREAKDOWN" : bullRev ? "L3 REVERSAL" : bearRev ? "H3 REVERSAL" : bullRetest ? "H4 RETEST" : bearRetest ? "L4 RETEST" : ibUp ? "ABOVE IB" : ibDown ? "BELOW IB" : "PRICE STRUCTURE"
+volumeOK = not na(volume) and volume > 0 and not na(cdStd) and cdStd > 0 and not na(deltaStd) and deltaStd > 0
+f_score(int d) =>
+    int score = 0
+    score += f_htf(d) ? 20 : 0
+    score += volumeOK and normalizedCD * d > 0.4 ? 15 : 0
+    score += pos == d ? 15 : 0
+    score += (d == 1 ? bullStructure : bearStructure) ? 15 : 0
+    score += not squeezeOn and squeezeMomentum * d > 0 ? 10 : 0
+    score += volumeOK and (d == 1 ? imbBull : imbBear) ? 10 : 0
+    score += volumeOK and (d == 1 ? obvBull : obvBear) ? 10 : 0
+    score += adxValue >= minADX and (plusDI - minusDI) * d > 0 ? 5 : 0
+    int available = volumeOK ? 100 : 65
+    int(math.round(score * 100.0 / available))
+bullScore = f_score(1)
+bearScore = f_score(-1)
+// Nearest level ahead of price, including all Camarilla levels.
+f_next(int d) =>
+    float result = na
+    for level in array.from(L5,L4,L3,L2,L1,CP,H1,H2,H3,H4,H5)
+        if not na(level) and (level - close) * d > syminfo.mintick
+            if na(result) or math.abs(level-close) < math.abs(result-close)
+                result := level
+    result
+riskBull = stopMode == "Entry candle" ? close-low+stopBuffer*syminfo.mintick : atr*slMult
+riskBear = stopMode == "Entry candle" ? high-close+stopBuffer*syminfo.mintick : atr*slMult
+nextBull = f_next(1)
+nextBear = f_next(-1)
+roomBull = na(nextBull) or nextBull-close >= riskBull*minRR
+roomBear = na(nextBear) or close-nextBear >= riskBear*minRR
+extended = math.abs(close-ema20) > atr*maxExtension
+flatEMA = math.abs(ema20-ema20[3]) < atr*0.1
+isHigherTF = timeframe.in_seconds() >= 3600
+
+baseOK = validTF and (isHigherTF or (inEntry and not squareOff))
+sqOK = not filterSQ or (squeezeOff and not squeezeOn)
+strongBull = candleColor == color.lime
+strongBear = candleColor == color.purple
+colourBull = strongBull or (not strongOnly and flowWeak and flowUp and not strongBear)
+colourBear = strongBear or (not strongOnly and flowWeak and flowDown)
+priceBull = priceBreak ? close > high[1] : close > open
+priceBear = priceBreak ? close < low[1] : close < open
+hybrid = entryMode == "Hybrid"
+commonBull = baseOK and sqOK and riskBull >= syminfo.mintick and (not requireCamRR or roomBull) and (not useIB or not ibSupported or ibUp)
+commonBear = baseOK and sqOK and riskBear >= syminfo.mintick and (not requireCamRR or roomBear) and (not useIB or not ibSupported or ibDown)
+colourLong = commonBull and volumeOK and colourBull and priceBull and (not hybrid or not filterEMA or close > ema20) and (not hybrid or not filterADX or adxValue >= minADX) and (not filterHTF or f_htf(1)) and (not filterUT or pos == 1) and (not filterOBV or obvBull) and (not filterIMB or imbBull) and (not filterExtension or not extended)
+colourShort = commonBear and volumeOK and colourBear and priceBear and (not hybrid or not filterEMA or close < ema20) and (not hybrid or not filterADX or adxValue >= minADX) and (not filterHTF or f_htf(-1)) and (not filterUT or pos == -1) and (not filterOBV or obvBear) and (not filterIMB or imbBear) and (not filterExtension or not extended)
+smartBase = (volumeOK or allowPriceOnly) and adxValue >= minADX and not extended and not flatEMA
+smartLong = commonBull and smartBase and f_htf(1) and pos == 1 and chartTrend == 1 and close > ema20 and bullMom and momentumVal > 0 and bullStructure and bullScore >= minScore and (mode != "Conservative" or (normalizedCD > 0.4 and imbBull))
+smartShort = commonBear and smartBase and f_htf(-1) and pos == -1 and chartTrend == -1 and close < ema20 and bearMom and momentumVal < 0 and bearStructure and bearScore >= minScore and (mode != "Conservative" or (normalizedCD < -0.4 and imbBear))
+// Claude label strength: CDV 40%, OBV 40%, imbalance 20%.
+flowCDPct = math.min(math.abs(normalizedCD) / 2.0, 1.0) * 100
+flowOBVAvg = ta.sma(math.abs(obvChange), 10)
+flowOBVPct = flowOBVAvg > 0 ? math.min(math.abs(obvChange) / flowOBVAvg, 2.0) * 50 : 0.0
+claudeStrength = math.min(math.max(flowCDPct * 0.4 + flowOBVPct * 0.4 + flowScore * 0.2, 0), 100)
+// Imported entries replace all previous entry modes; existing trade management remains.
+longOK = buySignal
+shortOK = sellSignal
+oppBear = colourExit != "Off" and (strongBear or (colourExit == "Any opposite" and flowWeak and flowDown))
+oppBull = colourExit != "Off" and (strongBull or (colourExit == "Any opposite" and flowWeak and flowUp and not strongBear))
+var int bearRun = 0
+var int bullRun = 0
+bearRun := oppBear ? nz(bearRun[1])+1 : 0
+bullRun := oppBull ? nz(bullRun[1])+1 : 0
+// Trend protection uses directional ADX and price structure.
+protectCE = close >= ema20 and (chartTrend == 1 or (adxValue >= 25 and plusDI > minusDI) or confirm1 == 1)
+protectPE = close <= ema20 and (chartTrend == -1 or (adxValue >= 25 and minusDI > plusDI) or confirm1 == -1)
+// Virtual trade state, not broker orders.
+var int active = 0
+var float entry = na
+var float initialSL = na
+var float trailingSL = na
+var float target1 = na
+var float target2 = na
+var bool hit1 = false
+var string reason = ""
+var string lastExit = ""
+bool enterCE = false
+bool enterPE = false
+bool exitCE = false
+bool exitPE = false
+bool tpEvent = false
+if barstate.isconfirmed and validTF
+    if active != 0 and not (longOK or shortOK)
+        stopHit = active == 1 ? low <= trailingSL : high >= trailingSL
+        finalHit = active == 1 ? high >= target2 : low <= target2
+        firstHit = active == 1 ? high >= target1 : low <= target1
+        flip = useUTExit and pos == -active
+        oppositeConfirmed = active == 1 ? bearRun >= exitBars : bullRun >= exitBars
+        structureBroken = active == 1 ? close < ema20 : close > ema20
+        trendProtected = active == 1 ? protectCE : protectPE
+
+        colourFlip = oppositeConfirmed and (not protectTrend or (structureBroken and not trendProtected))
+
+        sessionExit = not isHigherTF and (squareOff or newDay or not inMarket)
+
+        if stopHit or finalHit or flip or colourFlip or sessionExit
+            reason := stopHit ? "STOP / TRAIL" : finalHit ? "TARGET 2" : colourFlip ? "CDV COLOUR EXIT" : flip ? "UT REVERSAL" : "SESSION EXIT"
+            exitCE := active == 1
+            exitPE := active == -1
+            lastExit := (exitCE ? "CE: " : "PE: ") + reason
+            active := 0
+        else
+            if firstHit and not hit1
+                hit1 := true
+                tpEvent := true
+            candidate = active == 1 ? math.min(trailStop, close-syminfo.mintick) : math.max(trailStop, close+syminfo.mintick)
+            if useUTTrail
+                trailingSL := active == 1 ? math.max(trailingSL, candidate) : math.min(trailingSL, candidate)
+            if hit1 and moveBE
+                trailingSL := active == 1 ? math.max(trailingSL, entry) : math.min(trailingSL, entry)
+    else if longOK or shortOK
+        active := longOK ? 1 : -1
+        enterCE := active == 1
+        enterPE := active == -1
+        entry := close
+        risk = math.max(active == 1 ? riskBull : riskBear, syminfo.mintick)
+        initialSL := entry-active*risk
+        trailingSL := initialSL
+        nearest = active == 1 ? nextBull : nextBear
+        target2 := useCamTarget and not na(nearest) and math.abs(nearest-entry) >= risk*minRR ? (active == 1 ? math.min(entry+risk*rr,nearest) : math.max(entry-risk*rr,nearest)) : entry+active*risk*rr
+        target1 := entry+active*math.min(atr*tpMult,math.abs(target2-entry)*0.75)
+        hit1 := false
+        reason := setup
+pullbackWarning = active == 1 ? oppBear : active == -1 ? oppBull : false
+readyCE = baseOK and active == 0 and not longOK and (entryMode == "Smart Engine" ? f_htf(1) and bullScore >= minScore-15 and bullScore > bearScore : volumeOK and normalizedCD > 0.4)
+readyPE = baseOK and active == 0 and not shortOK and (entryMode == "Smart Engine" ? f_htf(-1) and bearScore >= minScore-15 and bearScore > bullScore : volumeOK and normalizedCD < -0.4)
+readyCEEvent = barstate.isconfirmed and readyCE and not readyCE[1]
+readyPEEvent = barstate.isconfirmed and readyPE and not readyPE[1]
+if showSignals and buySignal
+    label.new(bar_index, low, "🔥 BUY " + str.tostring(math.round(claudeStrength)) + "%", style=label.style_label_up, yloc=yloc.belowbar, color=color.lime, textcolor=color.white, size=size.tiny)
+
+if showSignals and sellSignal
+    label.new(bar_index, high, "🔥 SELL " + str.tostring(math.round(claudeStrength)) + "%", style=label.style_label_down, yloc=yloc.abovebar, color=color.purple, textcolor=color.white, size=size.tiny)
+
+if showSignals and exitCE
+    label.new(bar_index, high, "EXIT",
+         style=label.style_label_down,
+         color=color.purple,
+         textcolor=color.white,
+         size=size.tiny)
+
+if showSignals and exitPE
+    label.new(bar_index, low, "EXIT",
+         style=label.style_label_up,
+         color=color.purple,
+         textcolor=color.white,
+         size=size.tiny)
+plotshape(showSignals and tpEvent, "TP1", shape.circle, location.abovebar, color.aqua, size=size.tiny)
+plot(showLevels and active != 0 ? entry : na, "Entry", color.blue, 1, plot.style_circles)
+plot(showLevels and active != 0 ? target1 : na, "Target 1", color.lime, 1, plot.style_circles)
+plot(showLevels and active != 0 ? target2 : na, "Target 2", color.green, 1, plot.style_circles)
+plot(showLevels and active != 0 ? trailingSL : na, "Trade SL", color.red, 1, plot.style_circles)
+alertcondition(buySignal, "BUY CE", "BUY CE confirmed")
+alertcondition(sellSignal, "BUY PE", "BUY PE confirmed")
+alertcondition(exitCE or exitPE, "EXIT", "Virtual trade exit")
+alertcondition(tpEvent, "TP1", "First target reached")
+// Compact decision dashboard
+f_num(float x) =>
+    na(x) ? "-" : str.tostring(x, format.mintick)
+f_dir(int d) =>
+    d == 1 ? "BULL" : d == -1 ? "BEAR" : "MIXED"
+f_col(int d) =>
+    d == 1 ? color.green : d == -1 ? color.red : color.gray
+var table dash = table.new(position.top_right, 2, 22, bgcolor=color.black, border_width=1)
+f_row(int r, string k, string v, color c) =>
+    table.cell(dash, 0, r, k, text_color=color.white, bgcolor=color.rgb(45,45,45), text_size=size.normal)
+    table.cell(dash, 1, r, v, text_color=color.white, bgcolor=c, text_size=size.normal)
+action = exitCE ? "EXIT CE" : exitPE ? "EXIT PE" : enterCE ? "BUY CE" : enterPE ? "BUY PE" : active == 1 ? "HOLD CE" : active == -1 ? "HOLD PE" : "WAIT UT CROSS"
+actionCol = exitCE or exitPE ? color.purple : enterCE ? color.lime : enterPE ? color.purple : active != 0 ? color.blue : readyCE or readyPE ? color.orange : color.gray
+block = "WAIT UT CROSS"
+
+if barstate.islast or replayMode
+    if showDashboard
+        f_row(0,"ACTION",action,actionCol)
+        f_row(1,"BULL / BEAR",str.tostring(bullScore)+" / "+str.tostring(bearScore),f_col(bullScore > bearScore ? 1 : bullScore < bearScore ? -1 : 0))
+        f_row(2,"5M / 15M",f_dir(trend5)+" / "+f_dir(t15),f_col(trend5 == t15 ? trend5 : 0))
+        f_row(3,"1H / 4H",f_dir(t60)+" / "+f_dir(t240),f_col(t60 == t240 ? t60 : 0))
+        f_row(4,"UT",f_dir(pos),f_col(pos))
+        f_row(5,"ADX",str.tostring(adxValue,"#.0")+" "+adxText,adxColor)
+        f_row(6,"CDV",volumeOK ? str.tostring(normalizedCD,"#.00")+" "+cdText : "NO VOLUME",volumeOK ? cdColor : color.gray)
+        f_row(7,"IMB",volumeOK ? str.tostring(imbZ,"#.00")+" "+imbText : "UNAVAILABLE",volumeOK ? imbColor : color.gray)
+        f_row(8,"OBV",volumeOK ? obvText : "UNAVAILABLE",volumeOK ? obvColor : color.gray)
+        f_row(9,"SQZ",sqState,sqCol == color.yellow ? color.orange : sqCol)
+        f_row(10,"S-MOM",str.tostring(squeezeMomentum,"#.00"),momColor)
+        f_row(11,"ADR",adrText,adrColor)
+        f_row(12,"SETUP",active != 0 ? reason : setup,color.blue)
+        f_row(13,"ENTRY",active != 0 ? f_num(entry) : "-",color.blue)
+        f_row(14,"TP1",active != 0 ? f_num(target1)+(hit1 ? " HIT" : "") : "-",color.green)
+        f_row(15,"TP2",active != 0 ? f_num(target2) : "-",color.green)
+        f_row(16,"INITIAL SL",active != 0 ? f_num(initialSL) : "-",color.red)
+        f_row(17,"TRAIL SL",active != 0 ? f_num(trailingSL) : "-",color.red)
+        f_row(18,"RR",active != 0 ? str.tostring(math.abs(target2-entry)/math.abs(entry-initialSL),"#.00") : "-",color.gray)
+        f_row(19,"STATUS",exitCE or exitPE ? reason : active != 0 ? (pullbackWarning ? "PULLBACK / HOLD" : "MANAGING") : block, pullbackWarning ? color.orange : color.gray)
+        f_row(20,"MODE","DUAL UT CROSS",color.blue)
+        f_row(21,"LAST EXIT",lastExit == "" ? "-" : lastExit,color.gray)
+    else
+        table.clear(dash,0,0,1,21)
+
